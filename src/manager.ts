@@ -213,7 +213,14 @@ export class SessionManager {
     this.options = options;
     this.workdirRoots = options.workdirRoots?.length ? options.workdirRoots : parseRoots(undefined, options.workdir);
     fs.mkdirSync(options.sessionDir, { recursive: true });
-    this.files = new SessionFileCache({ onAsyncUpdate: () => this.invalidateIndex() });
+    // 512 MB: large real sessions (the biggest here parse to ~190 MB) must
+    // stay resident. The old 100 MB default evicted any one of them whenever a
+    // third session loaded, so every /messages after that cold-reparsed the
+    // whole file — the recurring source of client "request timed out".
+    this.files = new SessionFileCache({
+      maxMessageBytes: 512 * 1024 * 1024,
+      onAsyncUpdate: () => this.invalidateIndex(),
+    });
     if (!options.noTimers) {
       setInterval(() => this.sweep(), 60_000).unref();
       setTimeout(() => void this.collectLeaseGarbage(), 5_000).unref();

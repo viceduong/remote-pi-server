@@ -709,13 +709,25 @@ export class Session {
       } catch { /* abort below still runs */ }
     }
     try {
-      await this.request({ type: 'abort' }, 15_000);
+      // Short wait: a healthy agent acks an abort in well under a second. A
+      // wedged child (stuck turn / dead RPC loop) never acks — rather than
+      // block the client for 15s, give up fast and KILL the bridge child so
+      // the next prompt respawns a clean one. A TUI owner we cannot kill;
+      // report the failure promptly so the client stops waiting.
+      await this.request({ type: 'abort' }, 2_000);
       this.clearQuestion(false);
       this.clearStreamingIdentity(false); // §13: abort settled — no message in progress
       this.emitStatus(true);
       return true;
     } catch (err) {
       this.log.warn({ sessionId: this.id, err: (err as Error).message }, 'abort failed');
+      if (this.proc) {
+        // Bridge child wedged: force-restart it. stop('aborted') kills the
+        // process; onChildClose rejects pending RPCs and marks it terminated,
+        // and ensureRunning respawns on the next prompt.
+        this.log.warn({ sessionId: this.id }, 'abort unacked — killing wedged bridge child');
+        this.stop('aborted');
+      }
       return false;
     }
   }
