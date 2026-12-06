@@ -31,10 +31,18 @@ export function spawnPiProcess(
   args: string[],
   workdir: string,
 ): ChildProcess {
+  // Very large sessions (tens of thousands of messages) can push the child
+  // past Node's default old-space and die with a native fault (0xC0000005)
+  // mid-turn — no JS error, so the abort RPC never acks and the client sees a
+  // "request timed out". Raise the heap so big sessions load without OOM.
+  const env = {
+    ...process.env,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=4096`.trim(),
+  };
   if (IS_WIN) {
-    return spawn('cmd.exe', ['/c', bin, ...args], { cwd: workdir, windowsHide: true });
+    return spawn('cmd.exe', ['/c', bin, ...args], { cwd: workdir, windowsHide: true, env });
   }
-  return spawn(bin, args, { cwd: workdir });
+  return spawn(bin, args, { cwd: workdir, env });
 }
 
 /** Kill the complete wrapper/process tree on Windows; child.kill() only kills
