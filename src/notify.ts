@@ -27,7 +27,7 @@ import {
   type BarkRequestBody, type BarkResult,
 } from './bark.js';
 import { canonicalText } from './history.js';
-import { LineSplitter, parseEntry } from './jsonl.js';
+import { LineSplitter, decodeUtf8, parseEntry } from './jsonl.js';
 import { KeyCounter, countsAt, isMessageEntry, scanKeySnapshot, type KeySnapshot } from './keys.js';
 import { writeAtomic } from './lease.js';
 import { demangleDir } from './paths.js';
@@ -767,7 +767,10 @@ async function readHead(file: string, max: number): Promise<string> {
   try {
     const buf = Buffer.alloc(max);
     const { bytesRead } = await fh.read(buf, 0, max, 0);
-    return buf.subarray(0, bytesRead).toString('utf8');
+    // TextDecoder, not Buffer.toString: a fixed-size read can end mid-character
+    // and Buffer.toString('utf8') on a split multi-byte sequence trips Node's
+    // native StringBytes assertion (written == u16size) and kills the process.
+    return decodeUtf8(buf.subarray(0, bytesRead));
   } finally {
     await fh.close();
   }
