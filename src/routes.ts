@@ -40,12 +40,18 @@ const ImageSchema = z.object({
   data: z.string().min(1).max(8_000_000),
   mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp', 'image/gif']),
 });
+// §17b: attached non-image files. The bytes were already streamed to the
+// server via POST /files, which returned each temp path; the prompt carries
+// only those paths. Each must be a temp file this server wrote (validated in
+// the manager), never an arbitrary path a client could name.
+const FILE_PATH = z.string().min(1).max(4096);
 const TurnSchema = z.object({
   message: z.string().min(1).max(50_000),
   streamingBehavior: z.enum(['steer', 'followUp']).optional(),
   // Client-generated idempotency key; legacy clients may omit it.
   clientMessageId: IDEMPOTENCY_KEY.optional(),
   images: z.array(ImageSchema).max(8).optional(),
+  filePaths: z.array(FILE_PATH).max(10).optional(),
 });
 const TurnQuery = z.object({ force: flag });
 const ListQuery = z.object({ limit: intQ(50, 1, 200), before: tsQ });
@@ -149,8 +155,19 @@ export function registerRoutes(
     piVersion,
     api: '1.0',
     workdir: config.REMOTE_PI_WORKDIR,
-    features: ['chat', 'sessions', 'abort', 'history', 'sse', 'contract-v2', 'background-shells', ...(notify ? ['notify'] : [])],
+    features: ['chat', 'sessions', 'abort', 'history', 'sse', 'contract-v2', 'background-shells', 'file-uploads', ...(notify ? ['notify'] : [])],
   };
+
+  // §17b file uploads: buffer raw binary bodies so the upload route can write
+  // them to a temp file. Scoped to application/octet-stream only, so JSON
+  // routes keep their normal parser. 26 MB cap covers the 25 MB per-file
+  // client limit plus headroom.
+  const MAX_UPLOAD_BYTES = 26 * 1024 * 1024;
+  fastify.addContentTypeParser(
+    'application/octet-stream',
+    { parseAs: 'buffer', bodyLimit: MAX_UPLOAD_BYTES },
+    (_req, body, done) => { done(null, body); },
+  );
 
   const idOf = (req: FastifyRequest, reply: Reply): string | null =>
     parse(ID_PARAM, (req.params as { id?: string }).id, reply, 'session id');
@@ -285,7 +302,7 @@ export function registerRoutes(
         // stay intact, then promote it to immediate delivery with the requested
         // behavior (bypassing the busy gate). A duplicate clientMessageId that
         // already ran/finished returns the same item without re-sending.
-        const item = manager.enqueuePrompt(session, body.message, body.clientMessageId, body.images);
+        const item = manager.enqueuePrompt(session, body.message, body.clientMessageId, body.images, body.filePaths);
         if (item.status === 'failed') {
           return reply.code(409).send({ error: item.error ?? 'Previously failed idempotent turn', code: 'turn_failed' });
         }
@@ -309,7 +326,7 @@ export function registerRoutes(
       }
       // Everything else goes through the durable queue: dispatched at once
       // when the agent is idle, held (never lost, never doubled) when busy.
-      const item = manager.enqueuePrompt(session, body.message, body.clientMessageId, body.images);
+      const item = manager.enqueuePrompt(session, body.message, body.clientMessageId, body.images, body.filePaths);
       if (item.status === 'failed') {
         return reply.code(409).send({ error: item.error ?? 'Previously failed idempotent turn', code: 'turn_failed' });
       }
@@ -626,6 +643,29 @@ export function registerRoutes(
     const img = await manager.readImage(id, entryId, idx);
     if (!img) return reply.code(404).send({ error: 'Image not found' });
     return reply.header('content-type', img.mimeType).header('cache-control', 'private, max-age=31536000, immutable').send(img.data);
+  });
+
+  // §17b: stream one attached file to the server. Body is the raw bytes
+  // (content-type application/octet-stream); the original name rides in the
+  // x-file-name header. The bytes land in a temp file and the path comes back
+  // so a later prompt can reference it via filePaths. Large files go here
+  // instead of inline in the prompt JSON (which keeps a tiny body limit).
+  fastify.post('/api/sessions/:id/files', async (req, reply) => {
+    const id = idOf(req, reply);
+    if (!id) return;
+    const session = await manager.find(id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      return reply.code(400).send({ error: 'Empty or non-binary upload (send application/octet-stream)' });
+    }
+    const rawName = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'file';
+    try {
+      const saved = manager.saveUploadedFile(body, rawName);
+      return { path: saved.path, name: saved.name, size: body.length };
+    } catch (err) {
+      return reply.code(500).send({ error: (err as Error).message });
+    }
   });
 
   fastify.get('/api/sessions/:id/state', async (req, reply) => {

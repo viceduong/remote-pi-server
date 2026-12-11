@@ -1236,7 +1236,27 @@ export class SessionManager {
     return out;
   }
 
-  enqueuePrompt(session: Session, rawMessage: string, clientMessageId?: string, images?: PromptImage[]): QueueItem {
+  /** §17b: write one uploaded file to a temp path, keeping a sanitized form
+   * of its original name so the agent and the model see a meaningful filename.
+   * Returns the absolute temp path and the name used. */
+  saveUploadedFile(bytes: Buffer, rawName: string): { path: string; name: string } {
+    // Keep only the basename; strip anything path-like or unsafe so a crafted
+    // name can never escape the temp dir.
+    const base = (rawName.split(/[\\/]/).pop() ?? 'file').trim();
+    const safeName = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
+    const file = path.join(os.tmpdir(), `pi-remote-upload-${crypto.randomUUID()}-${safeName}`);
+    fs.writeFileSync(file, bytes);
+    return { path: file, name: safeName };
+  }
+
+  /** True only for a temp path this server produced via saveUploadedFile. */
+  private isOwnedUpload(p: string): boolean {
+    const resolved = path.resolve(p);
+    const inTmp = isInside(resolved, os.tmpdir());
+    return inTmp && path.basename(resolved).startsWith('pi-remote-upload-') && fs.existsSync(resolved);
+  }
+
+  enqueuePrompt(session: Session, rawMessage: string, clientMessageId?: string, images?: PromptImage[], filePaths?: string[]): QueueItem {
     let message = stripLoneSurrogates(rawMessage);
     if (clientMessageId) {
       const existing = session.queue.find((item) => item.clientMessageId === clientMessageId);
@@ -1250,6 +1270,17 @@ export class SessionManager {
       const paths = this.saveImageFiles(images);
       if (paths.length) {
         const list = paths.map((p) => `[image: ${p}]`).join('\n');
+        message = message ? `${message}\n\n${list}` : list;
+      }
+    }
+    // §17b: attached non-image files were already streamed to temp by
+    // POST /files; append each path so the agent can read it by path. Only
+    // paths this server actually wrote (our temp prefix) are honored — a
+    // client cannot smuggle an arbitrary filesystem path into the prompt.
+    if (filePaths && filePaths.length) {
+      const safe = filePaths.filter((p) => this.isOwnedUpload(p));
+      if (safe.length) {
+        const list = safe.map((p) => `[file: ${p}]`).join('\n');
         message = message ? `${message}\n\n${list}` : list;
       }
     }
