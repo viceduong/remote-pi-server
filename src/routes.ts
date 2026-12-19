@@ -168,6 +168,17 @@ export function registerRoutes(
     { parseAs: 'buffer', bodyLimit: MAX_UPLOAD_BYTES },
     (_req, body, done) => { done(null, body); },
   );
+  // Registering ANY custom parser makes fastify reject a content-type it has no
+  // parser for with 415 — which broke bodiless POSTs (abort / background) that
+  // carry no Content-Type. Add a catch-all that accepts other types but only
+  // when the body is empty; a non-empty unknown type still 415s.
+  fastify.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => {
+    if (body && body.length > 0) {
+      done(Object.assign(new Error('Unsupported Media Type'), { statusCode: 415 }), undefined);
+      return;
+    }
+    done(null, undefined);
+  });
 
   const idOf = (req: FastifyRequest, reply: Reply): string | null =>
     parse(ID_PARAM, (req.params as { id?: string }).id, reply, 'session id');
