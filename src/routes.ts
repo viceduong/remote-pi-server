@@ -160,9 +160,9 @@ export function registerRoutes(
 
   // §17b file uploads: buffer raw binary bodies so the upload route can write
   // them to a temp file. Scoped to application/octet-stream only, so JSON
-  // routes keep their normal parser. 26 MB cap covers the 25 MB per-file
+  // routes keep their normal parser. 258 MB cap covers the 256 MB per-file
   // client limit plus headroom.
-  const MAX_UPLOAD_BYTES = 26 * 1024 * 1024;
+  const MAX_UPLOAD_BYTES = 258 * 1024 * 1024;
   fastify.addContentTypeParser(
     'application/octet-stream',
     { parseAs: 'buffer', bodyLimit: MAX_UPLOAD_BYTES },
