@@ -661,7 +661,10 @@ export function registerRoutes(
   // x-file-name header. The bytes land in a temp file and the path comes back
   // so a later prompt can reference it via filePaths. Large files go here
   // instead of inline in the prompt JSON (which keeps a tiny body limit).
-  fastify.post('/api/sessions/:id/files', async (req, reply) => {
+  // Route-level bodyLimit overrides the small instance bodyLimit (12 MB, kept
+  // low for JSON prompts) so a large file upload isn't rejected with 413
+  // before the octet-stream parser runs.
+  fastify.post('/api/sessions/:id/files', { bodyLimit: MAX_UPLOAD_BYTES }, async (req, reply) => {
     const id = idOf(req, reply);
     if (!id) return;
     const session = await manager.find(id);
