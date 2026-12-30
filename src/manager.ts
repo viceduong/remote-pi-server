@@ -176,6 +176,14 @@ const UNOWNED_WRITE_WINDOW_MS = 30_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Sanitize an uploaded file's original name to a safe basename (no path, no
+ * unsafe chars), so it can never escape the temp dir. Shared by the single
+ * and chunked upload paths. */
+function Manager_safeUploadName(rawName: string): string {
+  const base = (rawName.split(/[\\/]/).pop() ?? 'file').trim();
+  return base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
+}
+
 function shorten(text: string): string {
   return text.length > 48 ? `${text.slice(0, 48)}…` : text;
 }
@@ -1240,13 +1248,57 @@ export class SessionManager {
    * of its original name so the agent and the model see a meaningful filename.
    * Returns the absolute temp path and the name used. */
   saveUploadedFile(bytes: Buffer, rawName: string): { path: string; name: string } {
-    // Keep only the basename; strip anything path-like or unsafe so a crafted
-    // name can never escape the temp dir.
-    const base = (rawName.split(/[\\/]/).pop() ?? 'file').trim();
-    const safeName = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
+    const safeName = Manager_safeUploadName(rawName);
     const file = path.join(os.tmpdir(), `pi-remote-upload-${crypto.randomUUID()}-${safeName}`);
     fs.writeFileSync(file, bytes);
     return { path: file, name: safeName };
+  }
+
+  /** In-flight chunked uploads: uploadId → open temp file + progress. */
+  private readonly chunkUploads = new Map<string, { path: string; name: string; fd: number; next: number; count: number; size: number; lastAt: number }>();
+
+  /**
+   * §17b: append one chunk of a chunked upload. Chunks must arrive in order
+   * (0..count-1). On the final chunk the temp file is closed and its
+   * {path,name,size} returned; otherwise undefined. Reused uploadIds, gaps and
+   * mismatched counts are rejected. Stale partial uploads are swept so a
+   * dropped client cannot leak an open fd / temp file forever.
+   */
+  appendUploadChunk(uploadId: string, rawName: string, index: number, count: number, bytes: Buffer):
+    { path: string; name: string; size: number } | undefined {
+    this.sweepStaleChunkUploads();
+    let up = this.chunkUploads.get(uploadId);
+    if (!up) {
+      if (index !== 0) throw new Error('First chunk missing (index !== 0)');
+      const safeName = Manager_safeUploadName(rawName);
+      const file = path.join(os.tmpdir(), `pi-remote-upload-${crypto.randomUUID()}-${safeName}`);
+      const fd = fs.openSync(file, 'w');
+      up = { path: file, name: safeName, fd, next: 0, count, size: 0, lastAt: Date.now() };
+      this.chunkUploads.set(uploadId, up);
+    }
+    if (count !== up.count) throw new Error('Chunk count changed mid-upload');
+    if (index !== up.next) throw new Error(`Out-of-order chunk (want ${up.next}, got ${index})`);
+    fs.writeSync(up.fd, bytes);
+    up.next += 1;
+    up.size += bytes.length;
+    up.lastAt = Date.now();
+    if (up.next < up.count) return undefined;
+    // Last chunk: finalize.
+    fs.closeSync(up.fd);
+    this.chunkUploads.delete(uploadId);
+    return { path: up.path, name: up.name, size: up.size };
+  }
+
+  /** Drop chunked uploads idle for > 2 min (client vanished mid-upload). */
+  private sweepStaleChunkUploads(): void {
+    const cutoff = Date.now() - 120_000;
+    for (const [id, up] of this.chunkUploads) {
+      if (up.lastAt < cutoff) {
+        try { fs.closeSync(up.fd); } catch { /* already closed */ }
+        try { fs.unlinkSync(up.path); } catch { /* gone */ }
+        this.chunkUploads.delete(id);
+      }
+    }
   }
 
   /** True only for a temp path this server produced via saveUploadedFile. */

@@ -682,6 +682,39 @@ export function registerRoutes(
     }
   });
 
+  // §17b chunked upload: large files sent over a proxy that caps request
+  // bodies (Cloudflare free tier = 100 MB) arrive as a sequence of chunks.
+  // Each carries x-upload-id (client-chosen), x-chunk-index, x-chunk-count,
+  // x-file-name; the body is the raw bytes for that chunk. Chunks append in
+  // order to one temp file; the final chunk's response is the same
+  // {path,name,size} a single /files upload returns. 16 MB route limit holds
+  // an 8 MB chunk plus headroom and stays well under the proxy cap.
+  fastify.post('/api/sessions/:id/files/chunk', { bodyLimit: 16 * 1024 * 1024 }, async (req, reply) => {
+    const id = idOf(req, reply);
+    if (!id) return;
+    const session = await manager.find(id);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const body = req.body;
+    if (!Buffer.isBuffer(body)) {
+      return reply.code(400).send({ error: 'Non-binary chunk (send application/octet-stream)' });
+    }
+    const h = req.headers;
+    const uploadId = typeof h['x-upload-id'] === 'string' ? h['x-upload-id'] : '';
+    const index = Number(h['x-chunk-index']);
+    const count = Number(h['x-chunk-count']);
+    const rawName = typeof h['x-file-name'] === 'string' ? h['x-file-name'] : 'file';
+    if (!uploadId || !Number.isInteger(index) || !Number.isInteger(count) || count < 1 || index < 0 || index >= count) {
+      return reply.code(400).send({ error: 'Invalid chunk headers' });
+    }
+    try {
+      const done = manager.appendUploadChunk(uploadId, rawName, index, count, body);
+      if (done) return { path: done.path, name: done.name, size: done.size };
+      return { received: index + 1, of: count };
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
   fastify.get('/api/sessions/:id/state', async (req, reply) => {
     const id = idOf(req, reply);
     if (!id) return;
